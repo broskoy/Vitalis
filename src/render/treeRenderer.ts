@@ -1,28 +1,46 @@
 import { select, type Selection } from 'd3-selection';
-import { easeCubicInOut } from 'd3-ease';
+import { easeBackOut, easeCubicInOut, easeCubicOut } from 'd3-ease';
 import type { TreeProvider } from '../data/types';
 import { displayParent, type View, type ViewNode } from '../layout/view';
 import { displayName, layoutView, type Role } from '../layout/radial';
 
 /**
- * SVG renderer. All motion runs through one requestAnimationFrame loop that
- * interpolates every node's POLAR state (θ, r) plus a few opacities, then
- * recomputes positions and link paths from those values each frame.
+ * SVG renderer. A re-center plays as a short timeline instead of one big blend:
  *
- * Nodes that persist between views interpolate directly. Entering and
- * exiting nodes are "anchored" to their nearest persisting ancestor: their
- * position is the ancestor's current position plus an offset that grows from
- * (or shrinks to) zero, so new grandchildren sprout out of a moving parent and
- * pruned ones fold back into it.
+ *   1. Nodes that leave the view fade out where they are (they don't move).
+ *   2. At the same time, nodes that stay slide to their new place, interpolated
+ *      in POLAR coordinates (θ, r) so branches swing around the circle.
+ *   3. Then new nodes grow, generation by generation: the branch line draws out
+ *      of its parent, the dot pops in at its tip, the label fades in last.
+ *
+ * Only elements whose state changes in a frame are touched in that frame, and
+ * during phase 3 nothing moves, so link paths are only re-measured, not reshaped.
  */
 
-const DURATION = 600;
+// Timeline (ms).
+/** Leaving nodes fade out in place. */
+const FADE = 300;
+/** Staying nodes slide to their new place. */
+const SLIDE = 700;
+/** One new branch: the line draws, the dot pops, the label fades in. */
+const GROW = 450;
+/** Delay between successive generations of new branches... */
+const STAGGER = 220;
+/** ...squeezed so the last generation starts at most this long after the first. */
+const MAX_GROW_SPREAD = 900;
+/** When nothing slides (e.g. a jump via the URL), growth starts this soon. */
+const GROW_AFTER_FADE = 200;
+/** A new up node (after going up) starts growing this far into the slide. */
+const SLOT_GROW_AT = 350;
+
 const TAU = Math.PI * 2;
 /** How far (px) from a dot the pointer may land and still pick it. */
 const PICK_REACH_MOUSE = 16;
 const PICK_REACH_TOUCH = 28;
 /** Within this distance a dot wins even over a label under the pointer. */
 const DOT_PRIORITY = 12;
+/** Mask that cuts the up arrow out of the parent node. */
+const UP_CUT = 'vitalis-up-cut';
 
 interface Press {
   key: string | null;
@@ -44,13 +62,15 @@ interface Vis {
   size: number; // circle radius
   lab: number; // radial label opacity
   ct: number; // center title opacity
-  at: number; // parent-slot arrow + title opacity
-  lo: number; // opacity of the link to the parent
+  at: number; // how much of the up arrow is cut out of the dot (parent slot)
+  ld: number; // how much of the link to the parent is drawn, 0–1
 }
 
-type Track =
-  | { mode: 'abs'; from: Vis; to: Vis; shortest: boolean }
-  | { mode: 'anchored'; anchor: string; from: Vis; to: Vis; d0: [number, number]; d1: [number, number] };
+type Anim = { start: number; end: number; primed?: boolean; done?: boolean; edgeAt?: number } & (
+  | { kind: 'slide'; from: Vis; to: Vis; shortest: boolean }
+  | { kind: 'fade'; from: Vis }
+  | { kind: 'grow'; to: Vis; root: boolean }
+);
 
 interface Item {
   key: string;
@@ -59,6 +79,16 @@ interface Item {
   parentKey: string | null;
   label: string | null;
   exiting: boolean;
+  /** Link drawn as a straight line (the center ↔ parent-slot link, before or after). */
+  straight: boolean;
+}
+
+interface NodeEls {
+  g: SVGGElement;
+  dot: SVGCircleElement;
+  plug: SVGCircleElement;
+  label: SVGTextElement;
+  title: SVGTextElement;
 }
 
 export interface RendererEvents {
@@ -69,19 +99,51 @@ export interface RendererEvents {
 }
 
 const lerp = (a: number, b: number, t: number) => a + (b - a) * t;
+const clamp01 = (x: number) => (x < 0 ? 0 : x > 1 ? 1 : x);
 const wrapDelta = (d: number) => ((((d + Math.PI) % TAU) + TAU) % TAU) - Math.PI;
+const normAngle = (th: number) => ((th % TAU) + TAU) % TAU;
 const px = (th: number, r: number) => r * Math.sin(th);
 const py = (th: number, r: number) => -r * Math.cos(th);
 
+/** Numbers written to the DOM are rounded: shorter strings, and unchanged values are skipped. */
+const r2 = (x: number) => String(Math.round(x * 100) / 100);
+
+/** Last value written per element/attribute, so unchanged attributes are not rewritten. */
+const written = new WeakMap<Element, Map<string, string | null>>();
+function set(el: Element, name: string, value: string | null) {
+  let m = written.get(el);
+  if (!m) written.set(el, (m = new Map()));
+  if (m.get(name) === value) return;
+  m.set(name, value);
+  if (value === null) el.removeAttribute(name);
+  else el.setAttribute(name, value);
+}
+
+/** Progress of a growing branch's line, from the branch's local time l (0–1). */
+const lineAt = (l: number) => easeCubicOut(clamp01(l / 0.55));
+
 /** Radial "step" link: arc at the parent's radius, then a radial segment out to the child. */
-function stepPath(pth: number, pr: number, cth: number, cr: number): string {
+function stepPath(pth: number, pr: number, cth: number, cr: number): { d: string; len: number } {
   const x0 = px(cth, pr), y0 = py(cth, pr);
   const x1 = px(cth, cr), y1 = py(cth, cr);
-  if (pr < 0.5) return `M${x0},${y0}L${x1},${y1}`;
+  if (pr < 0.5) return { d: `M${r2(x0)},${r2(y0)}L${r2(x1)},${r2(y1)}`, len: Math.abs(cr - pr) };
   const d = cth - pth;
   const large = Math.abs(d) > Math.PI ? 1 : 0;
   const sweep = d > 0 ? 1 : 0;
-  return `M${px(pth, pr)},${py(pth, pr)}A${pr},${pr} 0 ${large} ${sweep} ${x0},${y0}L${x1},${y1}`;
+  return {
+    d: `M${r2(px(pth, pr))},${r2(py(pth, pr))}A${r2(pr)},${r2(pr)} 0 ${large} ${sweep} ${r2(x0)},${r2(y0)}L${r2(x1)},${r2(y1)}`,
+    len: pr * Math.abs(d) + Math.abs(cr - pr),
+  };
+}
+
+/** Straight link from the child out to the edge of the parent's dot (center → parent slot). */
+function straightPath(p: Vis, c: Vis): { d: string; len: number } {
+  const x0 = px(c.th, c.r), y0 = py(c.th, c.r);
+  const x1 = px(p.th, p.r), y1 = py(p.th, p.r);
+  const dist = Math.hypot(x1 - x0, y1 - y0);
+  const len = Math.max(0, dist - p.size);
+  const k = dist > 0 ? len / dist : 0;
+  return { d: `M${r2(x0)},${r2(y0)}L${r2(x0 + (x1 - x0) * k)},${r2(y0 + (y1 - y0) * k)}`, len };
 }
 
 export class TreeRenderer {
@@ -92,7 +154,11 @@ export class TreeRenderer {
 
   private cur = new Map<string, Vis>();
   private items = new Map<string, Item>();
-  private tracks = new Map<string, Track>();
+  private anims = new Map<string, Anim>();
+  /** Parent state at the moment a node started leaving, so its link stays put. */
+  private frozen = new Map<string, Vis>();
+  private nodeEls = new Map<string, NodeEls>();
+  private linkEls = new Map<string, SVGPathElement>();
   private view: View | null = null;
   private raf = 0;
   private width = 0;
@@ -107,6 +173,18 @@ export class TreeRenderer {
     private events: RendererEvents,
   ) {
     this.svg = select(el);
+    // The arrow is a real cut-out (black in the mask), drawn in the dot's own
+    // bounding box so it scales with the dot.
+    const mask = this.svg.append('defs').append('mask').attr('id', UP_CUT).attr('maskContentUnits', 'objectBoundingBox');
+    mask.append('rect').attr('width', 1).attr('height', 1).attr('fill', 'white');
+    mask
+      .append('path')
+      .attr('d', 'M0.28,0.6L0.5,0.38L0.72,0.6')
+      .attr('fill', 'none')
+      .attr('stroke', 'black')
+      .attr('stroke-width', 0.13)
+      .attr('stroke-linecap', 'round')
+      .attr('stroke-linejoin', 'round');
     this.stage = this.svg.append('g');
     this.linkLayer = this.stage.append('g').attr('class', 'links');
     this.nodeLayer = this.stage.append('g').attr('class', 'nodes');
@@ -128,7 +206,6 @@ export class TreeRenderer {
   }
 
   show(view: View, animate: boolean) {
-    const firstRender = this.view === null;
     this.hoverKey = null;
     this.view = view;
     const { outer, margin } = this.geometry();
@@ -145,261 +222,325 @@ export class TreeRenderer {
         lab: pn.label ? 1 : 0,
         ct: pn.role === 'center' ? 1 : 0,
         at: pn.role === 'slot' ? 1 : 0,
-        lo: pn.role === 'ring' ? 1 : 0,
+        ld: pn.parentKey ? 1 : 0,
       });
     }
 
     const oldItems = this.items;
+    const items = new Map<string, Item>();
+    for (const [key, pn] of layout.nodes) {
+      items.set(key, {
+        key,
+        node: pn.node,
+        role: pn.role,
+        parentKey: pn.parentKey,
+        label: pn.label,
+        exiting: false,
+        straight: pn.role === 'center' || (animate && oldItems.get(key)?.role === 'center'),
+      });
+    }
+    cancelAnimationFrame(this.raf);
+
+    if (!animate) {
+      this.items = items;
+      this.cur = new Map(target);
+      this.anims.clear();
+      this.frozen.clear();
+      this.join(false);
+      this.draw(null);
+      return;
+    }
+
+    // A node counts as already on screen if any of it is visible (an
+    // interrupted transition may have left it half grown or half faded).
+    const onScreen = (v: Vis | undefined) => !!v && v.o > 0.05 && (v.size > 0.5 || v.ld > 0.05);
+    const kept = new Set<string>();
+    for (const key of target.keys()) if (onScreen(this.cur.get(key))) kept.add(key);
+
     const parentOf = (key: string): string | null =>
       key.endsWith('::more') ? key.slice(0, -6) : displayParent(this.provider, key);
     const centerLineage = new Set<string>();
     for (let k: string | null = view.center.key; k; k = parentOf(k)) centerLineage.add(k);
 
-    const tracks = new Map<string, Track>();
-    const hidden = (v: Vis): Vis => ({ ...v, o: 0, size: 0, lab: 0, ct: 0, at: 0, lo: 0 });
+    const anims = new Map<string, Anim>();
 
-    // 1. Persisting nodes: absolute polar interpolation.
-    for (const [key, to] of target) {
-      const from = this.cur.get(key);
-      if (!from || !animate) continue;
-      const f = { ...from };
-      const t = { ...to };
-      if (f.r < 0.5) f.th = t.th; // leaving the center: go straight out
-      if (t.r < 0.5) t.th = f.th; // arriving at the center: go straight in
-      const touchesSlot = oldItems.get(key)?.role === 'slot' || layout.nodes.get(key)!.role === 'slot';
-      tracks.set(key, { mode: 'abs', from: f, to: t, shortest: touchesSlot });
-    }
-
-    const anchorFor = (key: string, oldRoleOk: (k: string) => boolean): string | null => {
-      for (let k = parentOf(key); k; k = parentOf(k)) {
-        if (tracks.get(k)?.mode === 'abs' && target.has(k) && oldRoleOk(k)) return k;
-      }
-      return null;
-    };
-
-    // 2. Entering nodes.
-    for (const [key, to] of target) {
-      if (tracks.has(key)) continue;
-      if (!animate) continue;
-      const role = layout.nodes.get(key)!.role;
-      if (firstRender) {
-        tracks.set(key, { mode: 'abs', from: { ...hidden(to), r: 0 }, to, shortest: false });
-        continue;
-      }
-      if (role === 'slot') {
-        tracks.set(key, { mode: 'abs', from: { ...hidden(to), r: beyond }, to, shortest: false });
-        continue;
-      }
-      // Grow out of the nearest persisting ancestor, unless that ancestor was the
-      // parent slot (then the node would sweep around from 12 o'clock).
-      const anchor = anchorFor(key, (k) => oldItems.get(k)?.role !== 'slot');
-      if (anchor) {
-        const a = (tracks.get(anchor) as Extract<Track, { mode: 'abs' }>).to;
-        tracks.set(key, {
-          mode: 'anchored',
-          anchor,
-          from: hidden(to),
-          to,
-          d0: [0, 0],
-          d1: [to.th - a.th, to.r - a.r],
-        });
-      } else {
-        tracks.set(key, { mode: 'abs', from: { ...hidden(to), r: beyond }, to, shortest: false });
-      }
-    }
-
-    // 3. Exiting nodes.
+    // 1. Leaving nodes fade out in place; ancestors of the new center leave upward instead.
+    let anyExit = false;
     for (const [key, from] of this.cur) {
-      if (target.has(key) || !animate) continue;
+      if (target.has(key)) continue;
+      const old = oldItems.get(key);
+      if (!old || !onScreen(from)) continue;
+      anyExit = true;
+      items.set(key, { ...old, exiting: true });
       if (centerLineage.has(key)) {
-        // An ancestor of the new center: leave upward through the top gap.
         const f = { ...from };
         if (f.r < 0.5) f.th = 0;
-        tracks.set(key, { mode: 'abs', from: f, to: { ...hidden(f), th: 0, r: beyond }, shortest: true });
-        continue;
-      }
-      const anchor = anchorFor(key, (k) => layout.nodes.get(k)!.role !== 'slot');
-      if (anchor) {
-        const a = (tracks.get(anchor) as Extract<Track, { mode: 'abs' }>).from;
-        tracks.set(key, {
-          mode: 'anchored',
-          anchor,
-          from,
-          to: hidden(from),
-          d0: [from.th - a.th, from.r - a.r],
-          d1: [0, 0],
-        });
+        const to = { ...f, th: 0, r: beyond, o: 0, lab: 0, ct: 0 };
+        anims.set(key, { kind: 'slide', from: f, to, shortest: true, start: 0, end: SLIDE });
       } else {
-        tracks.set(key, { mode: 'abs', from, to: { ...hidden(from), r: beyond }, shortest: false });
+        const p = old.parentKey ? this.cur.get(old.parentKey) : undefined;
+        if (p && !this.frozen.has(key)) this.frozen.set(key, { ...p });
+        anims.set(key, { kind: 'fade', from, start: 0, end: FADE });
       }
+    }
+    for (const key of [...this.frozen.keys()]) if (!items.get(key)?.exiting) this.frozen.delete(key);
+
+    // 2. Staying nodes slide.
+    for (const key of kept) {
+      const f = { ...this.cur.get(key)! };
+      const t = { ...target.get(key)! };
+      if (f.r < 0.5) f.th = t.th; // leaving the center: go straight out
+      if (t.r < 0.5) t.th = f.th; // arriving at the center: go straight in
+      const shortest = oldItems.get(key)?.role === 'slot' || items.get(key)!.role === 'slot';
+      anims.set(key, { kind: 'slide', from: f, to: t, shortest, start: 0, end: SLIDE });
     }
 
-    // Rebuild the item list: new view + still-animating exits.
-    const items = new Map<string, Item>();
-    for (const [key, pn] of layout.nodes) {
-      items.set(key, { key, node: pn.node, role: pn.role, parentKey: pn.parentKey, label: pn.label, exiting: false });
-    }
-    if (animate) {
-      for (const key of this.cur.keys()) {
-        if (items.has(key)) continue;
-        const old = oldItems.get(key);
-        if (old) items.set(key, { ...old, exiting: true });
+    // 3. New nodes grow out of their parent, one generation after another.
+    // The parent slot grows out of the center; a new center just pops in.
+    const growParent = (key: string): string | null => {
+      const it = items.get(key)!;
+      return it.role === 'ring' ? it.parentKey : it.role === 'slot' ? view.center.key : null;
+    };
+    const stages = new Map<string, number>();
+    const stageOf = (key: string): number => {
+      let s = stages.get(key);
+      if (s === undefined) {
+        const gp = growParent(key);
+        s = !gp || kept.has(gp) ? 0 : stageOf(gp) + 1;
+        stages.set(key, s);
       }
+      return s;
+    };
+    let lastStage = 0;
+    for (const key of target.keys()) if (!kept.has(key)) lastStage = Math.max(lastStage, stageOf(key));
+    const growStart = kept.size ? SLIDE : anyExit ? GROW_AFTER_FADE : 0;
+    const stagger = lastStage ? Math.min(STAGGER, MAX_GROW_SPREAD / lastStage) : 0;
+    // A new parent slot grows already during the slide (out of the moving
+    // center), so the up node is there to tap again soon when going up twice.
+    const growAt = (key: string) =>
+      items.get(key)!.role === 'slot' && kept.has(view.center.key)
+        ? Math.min(growStart, SLOT_GROW_AT)
+        : growStart + stageOf(key) * stagger;
+    for (const [key, to] of target) {
+      if (kept.has(key)) continue;
+      const start = growAt(key);
+      anims.set(key, { kind: 'grow', to, root: items.get(key)!.role === 'center', start, end: start + GROW });
     }
+
+    // The center ↔ slot line belongs to the center but grows with whichever end is new.
+    const c = view.center.key;
+    const s = view.parentSlot?.key;
+    if (s && !(kept.has(c) && kept.has(s))) {
+      const a = anims.get(c)!;
+      a.edgeAt = kept.has(s) ? growAt(c) : growAt(s);
+      a.end = Math.max(a.end, a.edgeAt + GROW);
+    }
+
     this.items = items;
-    this.tracks = tracks;
+    this.anims = anims;
+    this.join(true);
 
-    if (!animate) {
-      this.cur = new Map(target);
-      cancelAnimationFrame(this.raf);
-      this.join();
-      this.draw();
-      return;
-    }
-
-    this.join();
-    cancelAnimationFrame(this.raf);
     const t0 = performance.now();
     const frame = (now: number) => {
-      const t = Math.min(1, (now - t0) / DURATION);
-      this.step(easeCubicInOut(t));
-      this.draw();
-      if (t < 1) {
+      if (this.tick(now - t0)) {
         this.raf = requestAnimationFrame(frame);
-      } else {
-        for (const [key, it] of this.items) {
-          if (it.exiting) {
-            this.items.delete(key);
-            this.cur.delete(key);
-          }
-        }
-        this.join();
-        this.draw();
+        return;
       }
+      // Done: drop what left, settle link shapes and label texts.
+      for (const [key, it] of this.items) {
+        if (it.exiting) {
+          this.items.delete(key);
+          this.cur.delete(key);
+        } else {
+          it.straight = it.role === 'center';
+        }
+      }
+      this.anims.clear();
+      this.frozen.clear();
+      this.join(false);
+      this.draw(null);
     };
     this.raf = requestAnimationFrame(frame);
   }
 
-  /** Advance every track to eased time `e`, writing into `cur`. */
-  private step(e: number) {
-    const next = new Map<string, Vis>();
-    const mix = (a: Vis, b: Vis): Vis => ({
-      th: lerp(a.th, b.th, e),
-      r: lerp(a.r, b.r, e),
-      o: lerp(a.o, b.o, e),
-      size: lerp(a.size, b.size, e),
-      lab: lerp(a.lab, b.lab, e),
-      ct: lerp(a.ct, b.ct, e),
-      at: lerp(a.at, b.at, e),
-      lo: lerp(a.lo, b.lo, e),
-    });
-    for (const [key, tr] of this.tracks) {
-      if (tr.mode !== 'abs') continue;
-      const v = mix(tr.from, tr.to);
-      if (tr.shortest) v.th = tr.from.th + wrapDelta(tr.to.th - tr.from.th) * e;
-      next.set(key, v);
+  /** State of an animated node at elapsed time `el` (ms). */
+  private valueAt(a: Anim, el: number): Vis {
+    let v: Vis;
+    if (a.kind === 'fade') {
+      v = { ...a.from, o: a.from.o * (1 - clamp01(el / FADE)) };
+    } else if (a.kind === 'slide') {
+      const e = easeCubicInOut(clamp01(el / SLIDE));
+      const { from: f, to: t } = a;
+      v = {
+        th: a.shortest ? f.th + wrapDelta(t.th - f.th) * e : lerp(f.th, t.th, e),
+        r: lerp(f.r, t.r, e),
+        o: lerp(f.o, t.o, e),
+        size: lerp(f.size, t.size, e),
+        lab: lerp(f.lab, t.lab, e),
+        ct: lerp(f.ct, t.ct, e),
+        at: lerp(f.at, t.at, e),
+        ld: lerp(f.ld, t.ld, e),
+      };
+    } else {
+      // Branch: line first, then the dot pops at its tip, then the label.
+      // Root (a brand-new center): the dot pops right away.
+      const l = (el - a.start) / GROW;
+      const pop = clamp01((l - (a.root ? 0 : 0.45)) / 0.35);
+      const text = clamp01((l - (a.root ? 0.25 : 0.6)) / 0.4);
+      v = {
+        ...a.to,
+        size: a.to.size * easeBackOut(pop),
+        lab: a.to.lab * text,
+        ct: a.to.ct * text,
+        ld: a.root ? 0 : a.to.ld * lineAt(l),
+      };
     }
-    for (const [key, tr] of this.tracks) {
-      if (tr.mode !== 'anchored') continue;
-      const a = next.get(tr.anchor)!;
-      const v = mix(tr.from, tr.to);
-      v.th = a.th + lerp(tr.d0[0], tr.d1[0], e);
-      v.r = a.r + lerp(tr.d0[1], tr.d1[1], e);
-      next.set(key, v);
+    if (a.edgeAt !== undefined) v.ld = lineAt((el - a.edgeAt) / GROW);
+    v.th = normAngle(v.th);
+    return v;
+  }
+
+  /** Advance to elapsed time `el`, redrawing only what changed. Returns false when finished. */
+  private tick(el: number): boolean {
+    const dirty = new Set<string>();
+    let running = false;
+    for (const [key, a] of this.anims) {
+      if (a.done) continue;
+      running = true;
+      // Nodes waiting to grow are drawn once (hidden), then left alone until their turn.
+      if (a.primed && el < a.start) continue;
+      this.cur.set(key, this.valueAt(a, el));
+      dirty.add(key);
+      a.primed = true;
+      if (el >= a.end) a.done = true;
     }
-    // Keep angles in [0, 2π) so an interrupted transition never starts from an
-    // out-of-range angle (which would make linear interpolation go the long way).
-    for (const v of next.values()) v.th = ((v.th % TAU) + TAU) % TAU;
-    this.cur = next;
+    this.draw(dirty);
+    return running;
   }
 
   /** Keyed D3 join: create/remove DOM for items. Runs once per view change, not per frame. */
-  private join() {
+  private join(animating: boolean) {
     const items = [...this.items.values()];
+    const hoverKey = this.hoverKey;
 
+    this.linkEls.clear();
+    const linkEls = this.linkEls;
     this.linkLayer
       .selectAll<SVGPathElement, Item>('path')
       .data(items.filter((d) => d.parentKey), (d) => d.key)
       .join('path')
-      .attr('class', (d) => `link ${d.node.kind}`);
+      .attr('class', (d) => `link ${d.node.kind}`)
+      .each(function (d) {
+        linkEls.set(d.key, this);
+      });
 
-    const nodes = this.nodeLayer
+    this.nodeEls.clear();
+    const nodeEls = this.nodeEls;
+    this.nodeLayer
       .selectAll<SVGGElement, Item>('g.node')
       .data(items, (d) => d.key)
       .join((enter) => {
         const g = enter.append('g').attr('class', 'node');
         g.append('circle').attr('class', 'dot');
+        // Covers the up-arrow cut-out while it fades in or out.
+        g.append('circle').attr('class', 'plug');
         g.append('text').attr('class', 'label').attr('dy', '0.32em');
         g.append('text').attr('class', 'title center-title').attr('y', 26).attr('text-anchor', 'middle');
-        const slot = g.append('g').attr('class', 'slot-ui');
-        slot.append('line').attr('class', 'stub');
-        slot.append('rect').attr('class', 'slot-hit').attr('x', -18).attr('y', -16).attr('width', 36).attr('height', 32);
-        slot.append('path').attr('class', 'arrow').attr('d', 'M-7,4L0,-4L7,4');
         return g;
-      });
-
-    nodes
+      })
       .attr('class', (d) =>
         [
           'node',
           d.role,
           d.node.kind,
           isInert(d) ? 'inert' : '',
-          d.key === this.hoverKey ? 'hovered' : '',
+          d.key === hoverKey ? 'hovered' : '',
           d.exiting ? 'exiting' : '',
         ].join(' '),
       )
       .each(function (d) {
-        const g = select(this);
-        g.select('text.label').text(d.label ?? '');
-        g.select('text.center-title').text(d.role === 'center' && d.node.name ? displayName(d.node) : '');
+        const [dot, plug, label, title] = this.children as unknown as [
+          SVGCircleElement,
+          SVGCircleElement,
+          SVGTextElement,
+          SVGTextElement,
+        ];
+        nodeEls.set(d.key, { g: this, dot, plug, label, title });
+        // While animating, a label or title that is going away keeps its old
+        // text so it can fade out; it is cleared once the transition ends.
+        if (d.label) label.textContent = d.label;
+        else if (!animating) label.textContent = '';
+        const t = d.role === 'center' && d.node.name ? displayName(d.node) : null;
+        if (t) title.textContent = t;
+        else if (!animating) title.textContent = '';
       });
   }
 
-  /** Per-frame attribute update from `cur`. */
-  private draw() {
+  /** Write the current state of the given nodes (null = all) to the DOM. */
+  private draw(dirty: Set<string> | null) {
     const cur = this.cur;
 
-    this.linkLayer.selectAll<SVGPathElement, Item>('path').each(function (d) {
-      const c = cur.get(d.key);
-      const p = d.parentKey ? cur.get(d.parentKey) : undefined;
-      if (!c || !p) {
-        this.setAttribute('d', '');
-        return;
+    for (const [key, path] of this.linkEls) {
+      const it = this.items.get(key);
+      if (!it?.parentKey) continue;
+      if (dirty && !dirty.has(key) && !dirty.has(it.parentKey)) continue;
+      const c = cur.get(key);
+      const p = this.frozen.get(key) ?? cur.get(it.parentKey);
+      if (!c || !p || c.ld < 0.001 || c.o < 0.001) {
+        set(path, 'd', null);
+        continue;
       }
-      this.setAttribute('d', stepPath(p.th, p.r, c.th, c.r));
-      this.setAttribute('opacity', String(c.lo * c.o));
-    });
+      const { d, len } = it.straight ? straightPath(p, c) : stepPath(p.th, p.r, c.th, c.r);
+      set(path, 'd', d);
+      if (it.node.kind === 'more') {
+        // Already dashed: fade in instead of drawing.
+        set(path, 'opacity', r2(c.o * c.ld));
+      } else {
+        set(path, 'opacity', r2(c.o));
+        set(path, 'stroke-dasharray', c.ld < 0.999 ? `${r2(len * c.ld)} ${r2(len + 1)}` : null);
+      }
+    }
 
-    this.nodeLayer.selectAll<SVGGElement, Item>('g.node').each(function (d) {
-      const v = cur.get(d.key);
-      if (!v) return;
-      this.setAttribute('transform', `translate(${px(v.th, v.r)},${py(v.th, v.r)})`);
-      this.setAttribute('opacity', String(v.o));
-      const [dot, label, ctitle, slotUi] = this.children as unknown as SVGElement[];
-      dot.setAttribute('r', String(Math.max(0, v.size)));
+    for (const [key, els] of this.nodeEls) {
+      if (dirty && !dirty.has(key)) continue;
+      const v = cur.get(key);
+      if (!v) continue;
+      const { g, dot, plug, label, title } = els;
+      set(g, 'transform', `translate(${r2(px(v.th, v.r))},${r2(py(v.th, v.r))})`);
+      set(g, 'opacity', r2(v.o));
+      const size = r2(Math.max(0, v.size));
+      set(dot, 'r', size);
+
+      // Up-arrow cut-out (parent slot). While it fades, a plug of the dot's
+      // colour covers the hole with the remaining opacity.
+      set(dot, 'mask', v.at > 0.01 ? `url(#${UP_CUT})` : null);
+      const fading = v.at > 0.01 && v.at < 0.99;
+      set(plug, 'display', fading ? null : 'none');
+      if (fading) {
+        set(plug, 'r', size);
+        set(plug, 'opacity', r2(1 - v.at));
+      }
 
       // Radial label, flipped on the left half so it never reads upside down.
-      const deg = (v.th * 180) / Math.PI - 90;
-      const flip = ((v.th % TAU) + TAU) % TAU > Math.PI;
-      const off = v.size + 4;
-      label.setAttribute('transform', `rotate(${flip ? deg + 180 : deg})`);
-      label.setAttribute('x', String(flip ? -off : off));
-      label.setAttribute('text-anchor', flip ? 'end' : 'start');
-      label.setAttribute('opacity', String(v.lab));
+      // Hidden labels keep their last geometry until they show again.
+      set(label, 'opacity', r2(v.lab));
+      if (v.lab > 0) {
+        const deg = (v.th * 180) / Math.PI - 90;
+        const flip = normAngle(v.th) > Math.PI;
+        const off = v.size + 4;
+        set(label, 'transform', `rotate(${r2(flip ? deg + 180 : deg)})`);
+        set(label, 'x', r2(flip ? -off : off));
+        set(label, 'text-anchor', flip ? 'end' : 'start');
+      }
 
-      ctitle.setAttribute('opacity', String(v.ct));
-      slotUi.setAttribute('opacity', String(v.at));
-      slotUi.style.display = v.at > 0.01 ? '' : 'none';
-      (slotUi.firstChild as SVGLineElement).setAttribute('y1', '6');
-      (slotUi.firstChild as SVGLineElement).setAttribute('y2', String(Math.max(6, v.r - 13)));
-    });
+      set(title, 'opacity', r2(v.ct));
+    }
   }
 
   /**
    * Hit testing. Dots are tiny, so instead of per-element hit areas we pick the
    * NEAREST visible node within reach of the pointer (more forgiving on touch).
-   * Pressing a node's label, the center title or the up arrow picks it directly.
+   * Pressing a node's label or the center title picks it directly.
    */
   private pick(ev: PointerEvent): string | null {
     const nearest = this.nearest(ev);
@@ -422,7 +563,7 @@ export class TreeRenderer {
     let bestDist = ev.pointerType === 'mouse' ? PICK_REACH_MOUSE : PICK_REACH_TOUCH;
     for (const it of this.items.values()) {
       const v = this.cur.get(it.key);
-      if (it.exiting || !v || v.o < 0.5) continue;
+      if (it.exiting || !v || v.o < 0.5 || v.size < 1) continue; // not grown yet
       const dist = Math.hypot(px(v.th, v.r) - x, py(v.th, v.r) - y);
       if (dist < bestDist) {
         bestDist = dist;
@@ -435,7 +576,7 @@ export class TreeRenderer {
   private setHover(key: string | null, ev?: PointerEvent) {
     if (key === this.hoverKey) return;
     this.hoverKey = key;
-    this.nodeLayer.selectAll<SVGGElement, Item>('g.node').classed('hovered', (d) => d.key === key);
+    for (const [k, els] of this.nodeEls) els.g.classList.toggle('hovered', k === key);
     const item = key ? this.items.get(key) : undefined;
     (this.svg.node() as SVGSVGElement).style.cursor = item && !isInert(item) ? 'pointer' : '';
     this.events.onHover(key, ev?.clientX ?? 0, ev?.clientY ?? 0);

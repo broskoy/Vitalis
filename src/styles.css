@@ -54,16 +54,16 @@ svg.tree {
 .link { fill: none; stroke: var(--link); stroke-width: 1.3; pointer-events: none; }
 .link.more { stroke: var(--link-more); stroke-dasharray: 2 3; }
 
-/* Picking is done by nearest-dot in the renderer; only labels, the center
-   title and the up arrow take pointer events directly. */
-.node .dot {
+/* Picking is done by nearest-dot in the renderer; only labels and the center
+   title take pointer events directly. */
+.node .dot, .node .plug {
   fill: var(--node); pointer-events: none;
   transform-box: fill-box; transform-origin: center; transition: transform 120ms ease-out;
 }
 .node.inert .dot { fill: var(--node-inert); }
-/* Hover = the dot (or up arrow) grows; text stays as is. */
-.node.hovered .dot { transform: scale(1.8); }
-.node.center.hovered .dot { transform: scale(1.25); }
+/* Hover = the dot grows; text stays as is. */
+.node.hovered :is(.dot, .plug) { transform: scale(1.8); }
+.node:is(.center, .slot).hovered :is(.dot, .plug) { transform: scale(1.25); }
 /* Grey (non-focusable) nodes don't react, so they don't read as clickable. */
 .node.inert.hovered .dot { transform: none; }
 .node.exiting, .node.exiting * { pointer-events: none !important; }
@@ -75,13 +75,6 @@ svg.tree {
 .node.more text.label { fill: var(--fg-muted); font-style: italic; }
 .node .title { font-size: 13px; font-weight: 600; }
 .node .center-title { fill: var(--fg); }
-.slot-ui .stub { stroke: var(--link); stroke-width: 1.2; stroke-dasharray: 2 3; }
-.slot-ui .arrow {
-  fill: none; stroke: var(--node); stroke-width: 2; stroke-linecap: round; stroke-linejoin: round;
-  transform-box: fill-box; transform-origin: center; transition: transform 120ms ease-out;
-}
-.slot-ui .slot-hit { fill: transparent; }
-.node.slot.hovered .arrow { transform: scale(1.4); }
 
 /* Preview card */
 .card {

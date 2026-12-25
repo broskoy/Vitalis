@@ -38,7 +38,7 @@ const MIN_INNER_LABEL_PX = 90;
 
 export function nodeSize(n: ViewNode, role: Role): number {
   if (role === 'center') return 9;
-  if (role === 'slot') return 0;
+  if (role === 'slot') return 8; // the parent: a node with an up arrow cut out
   // Uniform small dots; clade size is already shown by the wedge's angle.
   return n.kind === 'more' ? 2.5 : 3;
 }
@@ -76,8 +76,7 @@ export function layoutView(view: View, outerRadius: number, labelMargin: number)
     out.set(n.key, {
       node: n,
       role,
-      // The center keeps a (fading) link to the slot so the branch it arrived
-      // on dissolves smoothly instead of vanishing.
+      // The center is linked to the parent slot by a solid line.
       parentKey: isCenter ? (view.parentSlot?.key ?? null) : (n.parent?.key ?? null),
       theta,
       r: ringR(h.depth),
@@ -93,7 +92,7 @@ export function layoutView(view: View, outerRadius: number, labelMargin: number)
       parentKey: null,
       theta: 0,
       r: slotRadius,
-      size: 0,
+      size: nodeSize(view.parentSlot, 'slot'),
       label: null,
     });
   }
