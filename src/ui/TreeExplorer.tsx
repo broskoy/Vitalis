@@ -45,7 +45,7 @@ export const TreeExplorer: Component<{ provider: TreeProvider }> = (props) => {
   };
 
   onMount(() => {
-    renderer = new TreeRenderer(svg, p, {
+    renderer = new TreeRenderer(svg, {
       onTap(key, pointerType) {
         const v = view();
         const node = v.nodes.get(key);

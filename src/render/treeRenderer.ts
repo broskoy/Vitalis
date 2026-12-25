@@ -1,7 +1,6 @@
 import { select, type Selection } from 'd3-selection';
 import { easeBackOut, easeCubicInOut, easeCubicOut } from 'd3-ease';
-import type { TreeProvider } from '../data/types';
-import { displayParent, type View, type ViewNode } from '../layout/view';
+import type { View, ViewNode } from '../layout/view';
 import { displayName, layoutView, type Role } from '../layout/radial';
 
 /**
@@ -19,9 +18,9 @@ import { displayName, layoutView, type Role } from '../layout/radial';
 
 // Timeline (ms).
 /** Leaving nodes fade out in place. */
-const FADE = 300;
+const FADE = 450;
 /** Staying nodes slide to their new place. */
-const SLIDE = 700;
+const SLIDE = 1000;
 /** One new branch: the line draws, the dot pops, the label fades in. */
 const GROW = 450;
 /** Delay between successive generations of new branches... */
@@ -29,9 +28,9 @@ const STAGGER = 220;
 /** ...squeezed so the last generation starts at most this long after the first. */
 const MAX_GROW_SPREAD = 900;
 /** When nothing slides (e.g. a jump via the URL), growth starts this soon. */
-const GROW_AFTER_FADE = 200;
+const GROW_AFTER_FADE = 300;
 /** A new up node (after going up) starts growing this far into the slide. */
-const SLOT_GROW_AT = 350;
+const SLOT_GROW_AT = 500;
 
 const TAU = Math.PI * 2;
 /** How far (px) from a dot the pointer may land and still pick it. */
@@ -169,7 +168,6 @@ export class TreeRenderer {
 
   constructor(
     el: SVGSVGElement,
-    private provider: TreeProvider,
     private events: RendererEvents,
   ) {
     this.svg = select(el);
@@ -210,7 +208,6 @@ export class TreeRenderer {
     this.view = view;
     const { outer, margin } = this.geometry();
     const layout = layoutView(view, outer, margin);
-    const beyond = outer + margin * 1.2;
 
     const target = new Map<string, Vis>();
     for (const [key, pn] of layout.nodes) {
@@ -257,14 +254,9 @@ export class TreeRenderer {
     const kept = new Set<string>();
     for (const key of target.keys()) if (onScreen(this.cur.get(key))) kept.add(key);
 
-    const parentOf = (key: string): string | null =>
-      key.endsWith('::more') ? key.slice(0, -6) : displayParent(this.provider, key);
-    const centerLineage = new Set<string>();
-    for (let k: string | null = view.center.key; k; k = parentOf(k)) centerLineage.add(k);
-
     const anims = new Map<string, Anim>();
 
-    // 1. Leaving nodes fade out in place; ancestors of the new center leave upward instead.
+    // 1. Leaving nodes fade out where they are.
     let anyExit = false;
     for (const [key, from] of this.cur) {
       if (target.has(key)) continue;
@@ -272,16 +264,9 @@ export class TreeRenderer {
       if (!old || !onScreen(from)) continue;
       anyExit = true;
       items.set(key, { ...old, exiting: true });
-      if (centerLineage.has(key)) {
-        const f = { ...from };
-        if (f.r < 0.5) f.th = 0;
-        const to = { ...f, th: 0, r: beyond, o: 0, lab: 0, ct: 0 };
-        anims.set(key, { kind: 'slide', from: f, to, shortest: true, start: 0, end: SLIDE });
-      } else {
-        const p = old.parentKey ? this.cur.get(old.parentKey) : undefined;
-        if (p && !this.frozen.has(key)) this.frozen.set(key, { ...p });
-        anims.set(key, { kind: 'fade', from, start: 0, end: FADE });
-      }
+      const p = old.parentKey ? this.cur.get(old.parentKey) : undefined;
+      if (p && !this.frozen.has(key)) this.frozen.set(key, { ...p });
+      anims.set(key, { kind: 'fade', from, start: 0, end: FADE });
     }
     for (const key of [...this.frozen.keys()]) if (!items.get(key)?.exiting) this.frozen.delete(key);
 
